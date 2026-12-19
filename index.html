@@ -168,6 +168,8 @@
   /* Камера */
   #cam{position:fixed;inset:0;background:#000;z-index:40;display:none;flex-direction:column}
   #cam.on{display:flex}
+  /* пока открыта камера, остальной экран не рисуется (человечки не анимируются) - меньше лагов */
+  body.camOn #app, body.camOn #nav, body.camOn #pl{display:none}
   #camBox{position:relative;flex:1;overflow:hidden}
   #camBox video,#camBox canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
   #camBox video.mir,#camBox canvas.mir{transform:scaleX(-1)}
@@ -1409,19 +1411,79 @@ if (!P()) wizStart(false); else render();
      Видео никуда не отправляется - всё считается на телефоне.
      ========================================================= -->
 <script type="module">
-const VER='0.10.14';
-let landmarker=null, stream=null, running=false, mode='push', target=null, facing='user', count=0;
-let stage='up', minAng=180, hist=[], lastSpoken=0;
+// Почему камера не лагает (так делают и готовые ИИ-тренеры):
+// 1) ИИ считает в отдельном потоке (Web Worker) - экран и видео не тормозят (так советует Google);
+// 2) берём только самый свежий кадр, пока ИИ занят - кадры пропускаем, задержка не копится;
+// 3) кадр для ИИ уменьшаем до 384 px - модель всё равно смотрит в 256 px;
+// 4) точки сглаживаем фильтром One Euro - скелет не дрожит и не отстаёт;
+// 5) пока открыта камера, остальной экран скрыт и не рисуется.
+// Если отдельный поток не запустился (старый телефон) - считаем по-старому, но пропускаем кадры.
+const VER='0.10.14', CDN=`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+let stream=null, running=false, mode='push', target=null, facing='user', count=0;
+let stage='up', minAng=180, lastSpoken=0;
 const video=document.getElementById('camVideo'), canvas=document.getElementById('camCanvas'), ctx=canvas.getContext('2d');
 const hint=t=>document.getElementById('camHint').textContent=t;
 
-async function loadModel(){
-  if (landmarker) return landmarker;
-  const vision=await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/vision_bundle.mjs`);
-  const files=await vision.FilesetResolver.forVisionTasks(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/wasm`);
-  const opts=d=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:d},runningMode:'VIDEO',numPoses:1});
-  try{ landmarker=await vision.PoseLandmarker.createFromOptions(files,opts('GPU')) }catch(e){ landmarker=await vision.PoseLandmarker.createFromOptions(files,opts('CPU')) }
-  return landmarker;
+// Код отдельного потока. MediaPipe в таком потоке не умеет importScripts,
+// поэтому загрузчик WASM подгружаем сами, а importScripts подменяем пустышкой.
+const WORKER_CODE=`
+const CDN='${CDN}', MODEL='${MODEL}'; let lm=null;
+self.onmessage=async e=>{ const d=e.data; try{
+  if (d.type==='init'){
+    const loader=await (await fetch(CDN+'/wasm/vision_wasm_internal.js')).text(); (0,eval)(loader); self.importScripts=()=>{};
+    const {FilesetResolver,PoseLandmarker}=await import(CDN+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(CDN+'/wasm');
+    const o=dl=>({baseOptions:{modelAssetPath:MODEL,delegate:dl},runningMode:'VIDEO',numPoses:1});
+    try{ lm=await PoseLandmarker.createFromOptions(files,o('GPU')) }catch(er){ lm=await PoseLandmarker.createFromOptions(files,o('CPU')) }
+    postMessage({type:'ready'});
+  } else if (d.type==='frame'){
+    const r=lm.detectForVideo(d.bmp,d.ts); d.bmp.close();
+    postMessage({type:'res', L:(r.landmarks&&r.landmarks[0])||null});
+  }
+ }catch(er){ try{ d.bmp&&d.bmp.close() }catch(x){} postMessage({type:'error', msg:String(er)}) } };`;
+
+let engine=null, worker=null, wReady=null, busy=false, sentAt=0, mainLm=null, skipUntil=0, tsLast=0, loopId=0, lastVT=-1, warm=true;
+function initWorker(){
+  if (wReady) return wReady;
+  wReady=new Promise((ok,fail)=>{
+    worker=new Worker(URL.createObjectURL(new Blob([WORKER_CODE],{type:'text/javascript'})),{type:'module'});
+    const to=setTimeout(()=>fail(new Error('timeout')),30000);
+    worker.onmessage=e=>{ const d=e.data;
+      if (d.type==='ready'){ clearTimeout(to); ok() }
+      else if (d.type==='res'){ busy=false; onResult(d.L) }
+      else if (d.type==='error'){ busy=false; if(!engine){ clearTimeout(to); fail(new Error(d.msg)) } else console.warn(d.msg) } };
+    worker.onerror=e=>{ clearTimeout(to); fail(e) };
+    worker.postMessage({type:'init'});
+  });
+  return wReady;
+}
+async function loadMain(){
+  if (mainLm) return;
+  const vision=await import(CDN+'/vision_bundle.mjs');
+  const files=await vision.FilesetResolver.forVisionTasks(CDN+'/wasm');
+  const o=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numPoses:1});
+  try{ mainLm=await vision.PoseLandmarker.createFromOptions(files,o('GPU')) }catch(e){ mainLm=await vision.PoseLandmarker.createFromOptions(files,o('CPU')) }
+}
+async function loadEngine(){
+  if (engine) return;
+  try{ await initWorker(); engine='worker' }
+  catch(e){ console.warn('Отдельный поток не запустился, считаю в основном', e); try{ worker&&worker.terminate() }catch(x){} worker=null; await loadMain(); engine='main' }
+}
+const nextTs=()=> (tsLast=Math.max(tsLast+1, performance.now()));
+
+// Сглаживание точек: фильтр One Euro. Когда тело стоит - сильно гасит дрожание,
+// когда двигается быстро - почти не сглаживает, поэтому скелет не отстаёт.
+let filt=null, fT=0;
+const alpha=(cut,dt)=>{ const r=2*Math.PI*cut*dt; return r/(r+1) };
+function oneEuro(L){
+  const t=performance.now()/1000;
+  if (!filt){ filt=L.map(p=>({x:p.x,y:p.y,dx:0,dy:0})); fT=t; return L.map(p=>({...p})) }
+  const dt=Math.max(1/120,t-fT); fT=t;
+  return L.map((p,i)=>{ const f=filt[i], ad=alpha(1,dt);
+    f.dx+=ad*((p.x-f.x)/dt-f.dx); f.dy+=ad*((p.y-f.y)/dt-f.dy);
+    f.x+=alpha(1.2+4*Math.abs(f.dx),dt)*(p.x-f.x); f.y+=alpha(1.2+4*Math.abs(f.dy),dt)*(p.y-f.y);
+    return {x:f.x, y:f.y, z:p.z, visibility:p.visibility} });
 }
 // угол в точке b, градусы
 function ang(a,b,c){ const v1=[a.x-b.x,a.y-b.y], v2=[c.x-b.x,c.y-b.y];
@@ -1432,14 +1494,48 @@ function warn(t){ hint(t); const n=Date.now(); if(n-lastSpoken>2500){ lastSpoken
 // Камера: что смотрим в каждом режиме
 // push/pushK - отжимания (угол в локте), squat - приседания (колено), lunge - выпады (согнутое колено),
 // row - тяга рюкзака (локоть), bridge - ягодичный мост (угол в тазу), plank/plankK - планка (таймер, пока тело ровное)
-const TIPS={push:'Телефон на полу сбоку, в 2 метрах. Всё тело в кадре. Начинай!', pushK:'Телефон на полу сбоку, в 2 метрах. Начинай!',
+const TIPS={push:'Положи телефон на пол перед собой, в 1 метре, камерой к себе: видны голова и плечи. Или сбоку в 2 метрах. Начинай!',
+  pushK:'Положи телефон на пол перед собой, в 1 метре, камерой к себе. Или сбоку в 2 метрах. Начинай!',
   squat:'Телефон сбоку на уровне пояса, в 2–3 метрах. Начинай!', lunge:'Телефон сбоку, в 2–3 метрах, видны обе ноги. Начинай!',
   row:'Телефон сбоку на уровне пояса, в 2 метрах. Начинай!', bridge:'Телефон на полу сбоку, в 1,5–2 метрах. Начинай!',
   plank:'Телефон на полу сбоку. Встань в планку - таймер пойдёт сам.', plankK:'Телефон на полу сбоку. Встань в планку - таймер пойдёт сам.'};
 let goal=0, held=0, lastTs=0, goalSaid=false;
-function smooth(v){ hist.push(v); if(hist.length>3) hist.shift(); return hist.reduce((s,x)=>s+x,0)/hist.length }
+const smooth=v=>v;   // точки уже сглажены фильтром One Euro
+
+// Отжимания спереди (телефон на полу перед головой): локти спереди не видно,
+// поэтому смотрим, насколько опускаются плечи. Мерим в ширинах плеч -
+// тогда не важно, близко телефон или далеко. Верх и низ берём за последние 4 секунды.
+let votes=[], viewNow='', pf=null;
+function pushFront(L,sw){
+  const y=(L[11].y+L[12].y)/2, t=performance.now();
+  if (!pf) pf={win:[], best:0, repTop:0, repMax:0, sw};
+  if (stage==='up') pf.sw+= (sw-pf.sw)*0.1;            // масштаб берём, пока человек наверху
+  pf.win.push([t,y]); while (pf.win.length && t-pf.win[0][0]>4000) pf.win.shift();
+  let top=1e9, bot=-1e9; for (const [,v] of pf.win){ if(v<top) top=v; if(v>bot) bot=v }
+  const amp=(bot-top)/pf.sw, p=(y-top)/((bot-top)||1);
+  if (stage==='up'){
+    if (amp>0.2 && p>0.7){ stage='down'; pf.repTop=top; pf.repMax=y }
+  } else {
+    pf.repMax=Math.max(pf.repMax,y);
+    if (p<0.3){
+      stage='up';
+      const depth=(pf.repMax-pf.repTop)/pf.sw;
+      // засчитываем только полный повтор: не меньше 2/3 от твоего лучшего
+      if (depth>=Math.max(0.22, pf.best*0.65)){ pf.best=Math.max(pf.best,depth); count++; tick() }
+      else warn('Не засчитал - опускайся ниже, грудь почти до пола');
+    }
+  }
+}
 function analyze(L){
   const vis=i=>L[i].visibility??1;
+  // Отжимания: сами понимаем, откуда снимает телефон - спереди или сбоку
+  if (mode==='push'||mode==='pushK'){
+    const sw=Math.hypot(L[11].x-L[12].x, L[11].y-L[12].y);
+    votes.push(vis(11)>0.5&&vis(12)>0.5&&sw>0.12 ? 1 : 0); if (votes.length>15) votes.shift();
+    const v = votes.reduce((a,b)=>a+b,0) > votes.length/2 ? 'front' : 'side';
+    if (v!==viewNow){ viewNow=v; stage='up'; minAng=180; pf=null; hint(v==='front'?'Вижу тебя спереди - считаю по плечам':'Вижу тебя сбоку - считаю по локтям') }
+    if (v==='front'){ if (vis(11)<0.5||vis(12)<0.5) return hint('Не вижу плечи - положи телефон перед собой'); return pushFront(L,sw) }
+  }
   const left=vis(11)+vis(13)+vis(23)+vis(25)+vis(27) >= vis(12)+vis(14)+vis(24)+vis(26)+vis(28);
   const [sh,el,wr,hip,kn,an]=left?[11,13,15,23,25,27]:[12,14,16,24,26,28];
   const knees = mode==='pushK'||mode==='plankK';
@@ -1491,45 +1587,75 @@ function analyze(L){
   }
 }function tick(){ document.getElementById('camCnt').textContent=count; hint('Хорошо! '+count); say(String(count)); navigator.vibrate&&navigator.vibrate(60) }
 function draw(L){
-  ctx.clearRect(0,0,canvas.width,canvas.height);
+  // размер холста меняем только когда сменилось видео - иначе браузер каждый кадр пересоздаёт холст
+  if (canvas.width!==video.videoWidth || canvas.height!==video.videoHeight){ canvas.width=video.videoWidth; canvas.height=video.videoHeight }
+  const W=canvas.width, H=canvas.height, ok=i=>(L[i].visibility??1)>0.5;
+  ctx.clearRect(0,0,W,H);
   const Pp=[[11,13],[13,15],[12,14],[14,16],[11,12],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
-  ctx.lineWidth=5; ctx.strokeStyle='#ff9a2b';
-  Pp.forEach(([a,b])=>{ ctx.beginPath(); ctx.moveTo(L[a].x*canvas.width,L[a].y*canvas.height); ctx.lineTo(L[b].x*canvas.width,L[b].y*canvas.height); ctx.stroke() });
-  ctx.fillStyle='#fff'; [11,12,13,14,15,16,23,24,25,26,27,28].forEach(i=>{ ctx.beginPath(); ctx.arc(L[i].x*canvas.width,L[i].y*canvas.height,6,0,7); ctx.fill() });
+  ctx.lineWidth=5; ctx.strokeStyle='#ff9a2b'; ctx.lineCap='round';
+  ctx.beginPath();
+  Pp.forEach(([a,b])=>{ if(ok(a)&&ok(b)){ ctx.moveTo(L[a].x*W,L[a].y*H); ctx.lineTo(L[b].x*W,L[b].y*H) } });
+  ctx.stroke();
+  ctx.fillStyle='#fff'; ctx.beginPath();
+  [0,11,12,13,14,15,16,23,24,25,26,27,28].forEach(i=>{ if(ok(i)){ ctx.moveTo(L[i].x*W+6,L[i].y*H); ctx.arc(L[i].x*W,L[i].y*H,6,0,7) } });
+  ctx.fill();
 }
-let lastT=-1;
-function loop(){
+let lostAt=0;
+function onResult(L){
   if (!running) return;
-  if (video.readyState>=2 && video.currentTime!==lastT){
-    lastT=video.currentTime; canvas.width=video.videoWidth; canvas.height=video.videoHeight;
-    const r=landmarker.detectForVideo(video,performance.now());
-    if (r.landmarks&&r.landmarks[0]){ draw(r.landmarks[0]); analyze(r.landmarks[0]) } else { ctx.clearRect(0,0,canvas.width,canvas.height); hint('Встань в кадр целиком') }
+  if (!L){ if(!lostAt) lostAt=performance.now();
+    // тело пропало больше чем на секунду - всё начинаем отслеживать заново
+    if (performance.now()-lostAt>1000){ ctx.clearRect(0,0,canvas.width,canvas.height); filt=null; pf=null; hint('Встань в кадр целиком') }
+    return }
+  lostAt=0;
+  if (warm){ warm=false; hint(TIPS[mode]||'Начинай!') }
+  const F=oneEuro(L); draw(F); analyze(F);
+}
+// Подаём кадры в ИИ: только новые кадры камеры и только когда ИИ свободен
+function pump(id){
+  if (!running || id!==loopId) return;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(()=>pump(id)); else requestAnimationFrame(()=>pump(id));
+  if (video.readyState<2 || !video.videoWidth) return;
+  if (!video.requestVideoFrameCallback){ if (video.currentTime===lastVT) return; lastVT=video.currentTime }
+  if (engine==='worker'){
+    if (busy && performance.now()-sentAt<2000) return;     // ИИ ещё думает - этот кадр пропускаем
+    busy=true; sentAt=performance.now();
+    const w=384, h=Math.round(w*video.videoHeight/video.videoWidth);
+    createImageBitmap(video,{resizeWidth:w,resizeHeight:h,resizeQuality:'low'})
+      .then(bmp=>{ if(!running){ bmp.close(); busy=false; return } worker.postMessage({type:'frame',bmp,ts:nextTs()},[bmp]) })
+      .catch(()=>{ busy=false });
+  } else {
+    const t0=performance.now(); if (t0<skipUntil) return;
+    const r=mainLm.detectForVideo(video,nextTs()), dt=performance.now()-t0;
+    skipUntil = dt>35 ? performance.now()+dt : 0;          // медленный телефон - даём экрану отдохнуть
+    onResult((r.landmarks&&r.landmarks[0])||null);
   }
-  requestAnimationFrame(loop);
 }
 async function startStream(){
   if (stream) stream.getTracks().forEach(t=>t.stop());
-  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480},frameRate:{ideal:30}},audio:false});
   video.srcObject=stream; await video.play();
   const mir=facing==='user'; video.classList.toggle('mir',mir); canvas.classList.toggle('mir',mir);
 }
 window.openCam=async(m,sel,g)=>{
-  mode=m; target=sel; count=0; stage='up'; minAng=180; hist=[]; goal=g||0; held=0; lastTs=0; goalSaid=false;
-  document.getElementById('camCnt').textContent='0'; document.getElementById('cam').classList.add('on');
-  hint('Загружаю ИИ... (первый раз до 10 секунд)');
-  try{ await startStream(); await loadModel();
+  mode=m; target=sel; count=0; stage='up'; minAng=180; goal=g||0; held=0; lastTs=0; goalSaid=false;
+  votes=[]; viewNow=''; pf=null; filt=null; warm=true; lostAt=0; busy=false;
+  document.getElementById('camCnt').textContent='0'; document.getElementById('cam').classList.add('on'); document.body.classList.add('camOn');
+  hint(engine?'Включаю камеру...':'Загружаю ИИ... (первый раз до 10 секунд)');
+  try{ await Promise.all([startStream(), loadEngine()]);
     hint(TIPS[m]||'Телефон сбоку, в 2 метрах, всё тело в кадре. Начинай!');
-    running=true; loop();
+    running=true; pump(++loopId);
   }catch(e){ console.error(e); hint(location.protocol==='file:'?'Камера работает только на сайте (https)':'Нет доступа к камере или интернету. Разреши камеру в браузере.') }
 };
 function close(fill){
-  running=false; if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null }
-  document.getElementById('cam').classList.remove('on');
+  running=false; loopId++; if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null }
+  try{ speechSynthesis.cancel() }catch(e){}
+  document.getElementById('cam').classList.remove('on'); document.body.classList.remove('camOn');
   if (fill&&target==='@pl') window.plFromCam(count); else if (fill&&target){ const e=document.querySelector(target); if(e) e.value=count }
 }
 document.getElementById('camClose').onclick=()=>close(false);
 document.getElementById('camDone').onclick=()=>close(true);
-document.getElementById('camFlip').onclick=async()=>{ facing=facing==='user'?'environment':'user'; try{ await startStream() }catch(e){ hint('Не получилось сменить камеру') } };
+document.getElementById('camFlip').onclick=async()=>{ facing=facing==='user'?'environment':'user'; filt=null; pf=null; try{ await startStream(); if(running) pump(++loopId) }catch(e){ hint('Не получилось сменить камеру') } };
 </script>
 </body>
 </html>
